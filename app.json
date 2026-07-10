@@ -1,0 +1,36 @@
+{
+  "expo": {
+    "name": "Sheikah Scope",
+    "slug": "sheikah-scope",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Aim the scope at landmarks to mark them",
+        "NSLocationWhenInUseUsageDescription": "Your position anchors the waypoint ray-cast",
+        "NSMotionUsageDescription": "Device tilt aims the scope"
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "f0aa7e7b-cbcb-4b9f-92f5-d96aaabf9ca1"
+      }
+    },
+    "owner": "apphandro1s-organization"
+  }
+}
