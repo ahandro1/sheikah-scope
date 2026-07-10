@@ -31,6 +31,12 @@
         "projectId": "f0aa7e7b-cbcb-4b9f-92f5-d96aaabf9ca1"
       }
     },
-    "owner": "apphandro1s-organization"
+    "owner": "apphandro1s-organization",
+    "runtimeVersion": {
+      "policy": "sdkVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/f0aa7e7b-cbcb-4b9f-92f5-d96aaabf9ca1"
+    }
   }
 }
