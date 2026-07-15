@@ -39,3 +39,8 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# any env files
+.env*
+# on-device field diagnostics (never commit)
+diagnostics/
