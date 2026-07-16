@@ -1,9 +1,16 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, Pressable, FlatList, Image, Alert } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { View, Text, StyleSheet, Pressable, FlatList, Image, Alert, Modal } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { usePins, type Pin } from '../store/pins';
 import { COLORS } from '../components/theme';
 import PinDetailScreen from './PinDetailScreen';
+import {
+  listDiagnostics,
+  shareDiagnostic,
+  deleteDiagnostic,
+  shareAllDiagnostics,
+  type DiagnosticListEntry,
+} from '../lib/diagnostics';
 
 const THUMB_SIZE = 64;
 
@@ -79,6 +86,15 @@ export default function WaypointsScreen() {
     setDetailVisible(true);
   }, []);
 
+  const handleMovePin = useCallback(
+    (lat: number, lon: number, distanceM: number) => {
+      if (selectedPinId) updatePin(selectedPinId, { lat, lon, distanceM });
+    },
+    [selectedPinId, updatePin]
+  );
+
+  const [diagnosticsVisible, setDiagnosticsVisible] = useState(false);
+
   const renderItem = useCallback(
     ({ item }: { item: Pin }) => <WaypointRow pin={item} onPress={() => openPin(item.id)} />,
     [openPin]
@@ -90,9 +106,14 @@ export default function WaypointsScreen() {
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Waypoints</Text>
-        <Text style={styles.headerCount}>
-          {pins.length} {pins.length === 1 ? 'waypoint' : 'waypoints'}
-        </Text>
+        <View style={styles.headerRight}>
+          <Text style={styles.headerCount}>
+            {pins.length} {pins.length === 1 ? 'waypoint' : 'waypoints'}
+          </Text>
+          <Pressable style={styles.diagnosticsButton} onPress={() => setDiagnosticsVisible(true)}>
+            <Text style={styles.diagnosticsButtonText}>Diagnostics</Text>
+          </Pressable>
+        </View>
       </View>
 
       {showEmptyState ? (
@@ -125,8 +146,139 @@ export default function WaypointsScreen() {
         onDelete={handleDelete}
         onStartAdjust={handleStartAdjust}
         onStopAdjust={handleStopAdjust}
+        onMovePin={handleMovePin}
       />
+
+      <DiagnosticsModal visible={diagnosticsVisible} onClose={() => setDiagnosticsVisible(false)} />
     </SafeAreaView>
+  );
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function formatFileDate(ms: number | null): string {
+  if (ms == null) return '—';
+  return new Date(ms).toLocaleString();
+}
+
+function DiagnosticsModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const [entries, setEntries] = useState<DiagnosticListEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [sharingAll, setSharingAll] = useState(false);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const list = await listDiagnostics();
+      setEntries(list);
+    } catch {
+      Alert.alert('Could not load diagnostics', 'Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (visible) refresh();
+  }, [visible, refresh]);
+
+  const handleShare = useCallback(async (uri: string) => {
+    try {
+      await shareDiagnostic(uri);
+    } catch {
+      Alert.alert('Could not share file', 'Please try again.');
+    }
+  }, []);
+
+  const handleDelete = useCallback(
+    (entry: DiagnosticListEntry) => {
+      Alert.alert('Delete diagnostic?', `"${entry.name}" will be permanently removed.`, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            await deleteDiagnostic(entry.uri);
+            refresh();
+          },
+        },
+      ]);
+    },
+    [refresh]
+  );
+
+  const handleShareAll = useCallback(async () => {
+    if (entries.length === 0) return;
+    setSharingAll(true);
+    try {
+      await shareAllDiagnostics();
+    } catch {
+      Alert.alert('Could not share diagnostics', 'Please try again.');
+    } finally {
+      setSharingAll(false);
+    }
+  }, [entries.length]);
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={styles.diagOverlay}>
+        <Pressable style={styles.diagBackdrop} onPress={onClose} />
+        <View style={styles.diagSheet}>
+          <Text style={styles.diagTitle}>Diagnostics</Text>
+          <Text style={styles.diagCaption}>
+            Files contain GPS coordinates; they leave the device only when you share them.
+          </Text>
+
+          {loading ? (
+            <Text style={styles.diagEmptyText}>Loading…</Text>
+          ) : entries.length === 0 ? (
+            <Text style={styles.diagEmptyText}>No diagnostic files yet.</Text>
+          ) : (
+            <FlatList
+              data={entries}
+              keyExtractor={(item) => item.uri}
+              style={styles.diagList}
+              renderItem={({ item }) => (
+                <View style={styles.diagRow}>
+                  <View style={styles.diagRowText}>
+                    <Text style={styles.diagRowName} numberOfLines={1}>
+                      {item.name}
+                    </Text>
+                    <Text style={styles.diagRowMeta}>
+                      {formatFileDate(item.modifiedAt)} · {formatFileSize(item.sizeBytes)}
+                    </Text>
+                  </View>
+                  <Pressable style={styles.diagIconButton} onPress={() => handleShare(item.uri)}>
+                    <Text style={styles.diagIconButtonText}>Share</Text>
+                  </Pressable>
+                  <Pressable style={styles.diagIconButtonDanger} onPress={() => handleDelete(item)}>
+                    <Text style={styles.diagIconButtonDangerText}>Delete</Text>
+                  </Pressable>
+                </View>
+              )}
+            />
+          )}
+
+          <Pressable
+            style={styles.diagShareAllButton}
+            onPress={handleShareAll}
+            disabled={sharingAll || entries.length === 0}
+          >
+            <Text style={styles.diagShareAllButtonText}>
+              {sharingAll ? 'Preparing…' : 'Share all'}
+            </Text>
+          </Pressable>
+
+          <Pressable style={styles.closeButton} onPress={onClose}>
+            <Text style={styles.closeButtonText}>Close</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -178,6 +330,23 @@ const styles = StyleSheet.create({
   headerCount: {
     color: '#999',
     fontSize: 13,
+  },
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  diagnosticsButton: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#3a3226',
+  },
+  diagnosticsButtonText: {
+    color: COLORS.gold,
+    fontSize: 12,
+    fontWeight: '600',
   },
   listContent: {
     paddingHorizontal: 16,
@@ -254,5 +423,117 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: 'center',
     lineHeight: 18,
+  },
+  closeButton: {
+    marginTop: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  closeButtonText: {
+    color: '#999',
+    fontSize: 14,
+  },
+  diagOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'flex-end',
+  },
+  diagBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  diagSheet: {
+    backgroundColor: '#1a1a1a',
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: 1,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: '#3a3226',
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 32,
+    maxHeight: '85%',
+  },
+  diagTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: COLORS.gold,
+    marginBottom: 6,
+  },
+  diagCaption: {
+    color: '#999',
+    fontSize: 12,
+    lineHeight: 16,
+    marginBottom: 16,
+  },
+  diagEmptyText: {
+    color: '#999',
+    fontSize: 13,
+    textAlign: 'center',
+    paddingVertical: 24,
+  },
+  diagList: {
+    maxHeight: 360,
+  },
+  diagRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1f1f1f',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#3a3226',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+    gap: 8,
+  },
+  diagRowText: {
+    flex: 1,
+  },
+  diagRowName: {
+    color: '#eee',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  diagRowMeta: {
+    color: '#999',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  diagIconButton: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#E8C266',
+  },
+  diagIconButtonText: {
+    color: '#E8C266',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  diagIconButtonDanger: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: '#3a1f1f',
+  },
+  diagIconButtonDangerText: {
+    color: '#e06c6c',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  diagShareAllButton: {
+    marginTop: 12,
+    paddingVertical: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E8C266',
+    alignItems: 'center',
+  },
+  diagShareAllButtonText: {
+    color: '#E8C266',
+    fontWeight: '600',
+    fontSize: 15,
   },
 });

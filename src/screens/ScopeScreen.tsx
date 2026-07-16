@@ -9,7 +9,7 @@ import {
   Alert,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { useScopeSensors, useRawSensorDebug } from '../lib/sensors';
+import { useScopeSensors, useRawSensorDebug, computeShotSolution } from '../lib/sensors';
 import Reticle from '../components/Reticle';
 import TopHud from '../components/TopHud';
 import ShutterButton from '../components/ShutterButton';
@@ -28,12 +28,29 @@ import { haversineDistanceM, initialBearingDeg } from '../lib/geo';
 // -----------------------------------------------------------------------------
 // TargetResolver abstraction
 // -----------------------------------------------------------------------------
-export type TargetResolver = (s: {
+export interface ResolvedTarget {
   lat: number;
   lon: number;
-  headingDeg: number;
-  pitchDeg: number;
-}) => Promise<{ lat: number; lon: number; distanceM: number; elevationM: number } | null>;
+  distanceM: number;
+  elevationM: number;
+  // Additive confidence fields (see lib/raycast raycastWithConfidence) — a
+  // resolver that doesn't compute these can omit them; the UI degrades to the
+  // plain single-distance readout.
+  distanceLowM?: number;
+  distanceHighM?: number;
+  confidence?: 'high' | 'medium' | 'low';
+  openEnded?: boolean;
+}
+
+export type TargetResolver = (
+  s: {
+    lat: number;
+    lon: number;
+    headingDeg: number;
+    pitchDeg: number;
+  },
+  spreads?: { headingSpreadDeg: number; pitchSpreadDeg: number }
+) => Promise<ResolvedTarget | null>;
 
 // TODO(integration): wire real raycast + elevation service here.
 // Another agent owns the real raycast module (src/lib/raycast.ts) — do NOT import
@@ -56,8 +73,18 @@ export interface ScopeMark {
     headingDeg: number;
     pitchDeg: number;
     headingAccuracy: number | null;
+    // Additive fields from the settle-capture shot solution (see lib/sensors
+    // computeShotSolution) — the wiring integrator can use these to size
+    // uncertainty ranges / decide whether to prompt a retake. Existing
+    // consumers that ignore them are unaffected.
+    headingSpreadDeg: number;
+    pitchSpreadDeg: number;
+    steadiness: 'steady' | 'ok' | 'unstable';
+    sampleCount: number;
+    /** GPS horizontal accuracy at mark time, meters (for field diagnostics). */
+    locationAccuracyM: number | null;
   };
-  target: { lat: number; lon: number; distanceM: number; elevationM: number } | null;
+  target: ResolvedTarget | null;
 }
 
 // TODO(integration): connect to pin store. Default implementation just logs and
@@ -67,6 +94,8 @@ function defaultOnMark(mark: ScopeMark) {
 }
 
 const TARGET_POLL_INTERVAL_MS = 800;
+const STEADINESS_POLL_INTERVAL_MS = 250; // ~4Hz — cheap, computeShotSolution just scans the ring buffer
+const SETTLE_CAPTURE_MS = 400;
 // Heading accuracy considered "bad": raw -1 is invalid per Apple docs; Expo may
 // also quantize to 0-3, where lower is worse. Treat <=1 (or invalid -1) as bad.
 // This is a conservative, clearly-commented interpretation — real semantics are
@@ -90,15 +119,12 @@ export default function ScopeScreen({
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [screenFocused, setScreenFocused] = useState(true); // this screen is always "active" while mounted
   const [debugVisible, setDebugVisible] = useState(false);
-  const [target, setTarget] = useState<{
-    lat: number;
-    lon: number;
-    distanceM: number;
-    elevationM: number;
-  } | null>(null);
+  const [target, setTarget] = useState<ResolvedTarget | null>(null);
   const [targetLoading, setTargetLoading] = useState(false);
   const [markedVisible, setMarkedVisible] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
+  const [steadiness, setSteadiness] = useState<'steady' | 'ok' | 'unstable' | null>(null);
+  const [settling, setSettling] = useState(false);
 
   const cameraRef = useRef<CameraView>(null);
   const inFlightRef = useRef(false);
@@ -142,12 +168,19 @@ export default function ScopeScreen({
       inFlightRef.current = true;
       setTargetLoading(true);
       try {
-        const result = await targetResolver({
-          lat: s.location.lat,
-          lon: s.location.lon,
-          headingDeg: applyOffset(s.headingDeg, calOffsetRef.current),
-          pitchDeg: s.pitchDeg,
-        });
+        // Live preview keeps using the instantaneous reading (cheap, responsive),
+        // but also passes the currently-measured spread so a resolver that wants
+        // to size a preview uncertainty band can, without waiting for a shot.
+        const liveSolution = computeShotSolution();
+        const result = await targetResolver(
+          {
+            lat: s.location.lat,
+            lon: s.location.lon,
+            headingDeg: applyOffset(s.headingDeg, calOffsetRef.current),
+            pitchDeg: s.pitchDeg,
+          },
+          { headingSpreadDeg: liveSolution.headingSpreadDeg, pitchSpreadDeg: liveSolution.pitchSpreadDeg }
+        );
         setTarget(result);
       } catch (err) {
         console.warn('[ScopeScreen] targetResolver error', err);
@@ -159,6 +192,19 @@ export default function ScopeScreen({
     }, TARGET_POLL_INTERVAL_MS);
     return () => clearInterval(interval);
   }, [screenFocused, targetResolver]);
+
+  // Steadiness dot: cheap poll (just scans the ring buffer, no I/O) so the HUD
+  // reflects hand-wobble in near-real-time without waiting for a shot.
+  useEffect(() => {
+    if (!screenFocused) {
+      setSteadiness(null);
+      return;
+    }
+    const interval = setInterval(() => {
+      setSteadiness(computeShotSolution().steadiness);
+    }, STEADINESS_POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [screenFocused]);
 
   const handleHeadingLongPress = useCallback(() => {
     setDebugVisible((v) => !v);
@@ -216,36 +262,54 @@ export default function ScopeScreen({
 
   const handleShutterPress = useCallback(async () => {
     if (!cameraRef.current || !cameraReady) return;
-    const s = sensorsRef.current;
 
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.7 });
       const capturedAt = Date.now();
 
-      // Snapshot sensor values at this instant (calibration-corrected heading).
+      // Settle capture: hand wobble + the pitch EMA's lag make a single
+      // instantaneous reading unrepresentative of where the phone was
+      // actually pointed. Briefly show a "hold steady…" hint while the ring
+      // buffer keeps accumulating samples, then derive a robust estimate
+      // (circular median heading, median raw pitch) from the trailing window
+      // via computeShotSolution — used for BOTH the final resolver call and
+      // the recorded snapshot.
+      setSettling(true);
+      await new Promise((resolve) => setTimeout(resolve, SETTLE_CAPTURE_MS));
+      setSettling(false);
+
+      const solution = computeShotSolution();
+      const s = sensorsRef.current;
+      const resolvedHeadingDeg = solution.headingDeg ?? s.headingDeg;
+      const resolvedPitchDeg = solution.pitchDeg ?? s.pitchDeg;
+
+      // Snapshot sensor values from the settled solution (calibration-corrected heading).
       const snapshotSensors = {
         lat: s.location?.lat ?? 0,
         lon: s.location?.lon ?? 0,
-        headingDeg: applyOffset(s.headingDeg ?? 0, calOffsetRef.current),
-        pitchDeg: s.pitchDeg ?? 0,
+        headingDeg: applyOffset(resolvedHeadingDeg ?? 0, calOffsetRef.current),
+        pitchDeg: resolvedPitchDeg ?? 0,
         headingAccuracy: s.headingAccuracy,
+        headingSpreadDeg: solution.headingSpreadDeg,
+        pitchSpreadDeg: solution.pitchSpreadDeg,
+        steadiness: solution.steadiness,
+        sampleCount: solution.sampleCount,
+        locationAccuracyM: s.location?.accuracyM ?? null,
       };
 
-      // One more resolver call for the final answer.
-      let finalTarget: {
-        lat: number;
-        lon: number;
-        distanceM: number;
-        elevationM: number;
-      } | null = null;
-      if (s.location !== null && s.headingDeg !== null && s.pitchDeg !== null) {
+      // One more resolver call for the final answer, using the same settled solution.
+      let finalTarget: ResolvedTarget | null = null;
+      if (s.location !== null && resolvedHeadingDeg !== null && resolvedPitchDeg !== null) {
         try {
-          finalTarget = await targetResolver({
-            lat: s.location.lat,
-            lon: s.location.lon,
-            headingDeg: applyOffset(s.headingDeg, calOffsetRef.current),
-            pitchDeg: s.pitchDeg,
-          });
+          finalTarget = await targetResolver(
+            {
+              lat: s.location.lat,
+              lon: s.location.lon,
+              headingDeg: applyOffset(resolvedHeadingDeg, calOffsetRef.current),
+              pitchDeg: resolvedPitchDeg,
+            },
+            { headingSpreadDeg: solution.headingSpreadDeg, pitchSpreadDeg: solution.pitchSpreadDeg }
+          );
         } catch (err) {
           console.warn('[ScopeScreen] final targetResolver error', err);
         }
@@ -261,6 +325,7 @@ export default function ScopeScreen({
       showMarkedConfirmation();
     } catch (err) {
       console.warn('[ScopeScreen] takePictureAsync failed', err);
+      setSettling(false);
     }
   }, [cameraReady, onMark, targetResolver, showMarkedConfirmation]);
 
@@ -323,6 +388,7 @@ export default function ScopeScreen({
         onToggleDisplayMode={toggleHeadingDisplayMode}
         pitchDeg={sensors.pitchDeg}
         accuracyBad={accuracyBad}
+        steadiness={steadiness}
         calOffsetDeg={calibration.calibratedAt !== null ? calibration.offsetDeg : null}
         onClearCalibration={() => {
           Alert.alert('Clear calibration?', 'Headings go back to the uncorrected compass.', [
@@ -354,8 +420,16 @@ export default function ScopeScreen({
 
       <View style={styles.centerArea} pointerEvents="none">
         <Reticle marked={markedVisible} />
-        <TargetReadout distanceM={target?.distanceM ?? null} loading={targetLoading} />
-        {isGrazing && (
+        <TargetReadout
+          distanceM={target?.distanceM ?? null}
+          loading={targetLoading}
+          distanceLowM={target?.distanceLowM ?? null}
+          distanceHighM={target?.distanceHighM ?? null}
+          confidence={target?.confidence ?? null}
+          openEnded={target?.openEnded ?? false}
+        />
+        {settling && <Text style={styles.settleHint}>hold steady…</Text>}
+        {!settling && isGrazing && (
           <Text style={styles.grazingHint}>
             Aim near the horizon — distance readings are unreliable on flat ground
           </Text>
@@ -512,6 +586,20 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     color: COLORS.gold,
     fontSize: 11,
+    backgroundColor: 'rgba(10,16,20,0.75)',
+    borderRadius: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    overflow: 'hidden',
+  },
+  settleHint: {
+    marginTop: 10,
+    marginHorizontal: 40,
+    textAlign: 'center',
+    color: COLORS.cyan,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.5,
     backgroundColor: 'rgba(10,16,20,0.75)',
     borderRadius: 6,
     paddingVertical: 4,

@@ -3,6 +3,8 @@ import { View, Text, StyleSheet, Pressable } from 'react-native';
 import { COLORS } from './theme';
 import { formatHeading, formatPitch } from './cardinal';
 
+type Steadiness = 'steady' | 'ok' | 'unstable';
+
 interface TopHudProps {
   headingDeg: number | null;
   headingSource: 'true' | 'magnetic' | null;
@@ -14,7 +16,21 @@ interface TopHudProps {
   calOffsetDeg?: number | null;
   onClearCalibration?: () => void;
   onHeadingLongPress: () => void;
+  /** Rolling-window steadiness (see lib/sensors computeShotSolution). Omit to hide the dot. */
+  steadiness?: Steadiness | null;
 }
+
+const STEADINESS_COLORS: Record<Steadiness, string> = {
+  steady: '#5CE18C',
+  ok: COLORS.gold,
+  unstable: COLORS.warn,
+};
+
+const STEADINESS_LABELS: Record<Steadiness, string> = {
+  steady: 'STEADY',
+  ok: 'OK',
+  unstable: 'UNSTABLE',
+};
 
 /**
  * Top bar: heading in degrees + cardinal, pitch degrees, and a compass-accuracy
@@ -32,6 +48,7 @@ export default function TopHud({
   calOffsetDeg = null,
   onClearCalibration,
   onHeadingLongPress,
+  steadiness = null,
 }: TopHudProps) {
   return (
     <View style={styles.container} pointerEvents="box-none">
@@ -47,6 +64,16 @@ export default function TopHud({
             {headingSource === 'magnetic' && displayMode === 'true' ? '?' : ''}
           </Text>
         </Pressable>
+        {steadiness !== null && (
+          <View style={styles.steadinessChip}>
+            <View
+              style={[styles.steadinessDot, { backgroundColor: STEADINESS_COLORS[steadiness] }]}
+            />
+            <Text style={[styles.steadinessLabel, { color: STEADINESS_COLORS[steadiness] }]}>
+              {STEADINESS_LABELS[steadiness]}
+            </Text>
+          </View>
+        )}
       </Pressable>
 
       <View style={styles.pitchChip}>
@@ -103,6 +130,22 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     letterSpacing: 1,
+  },
+  steadinessChip: {
+    marginLeft: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  steadinessDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  steadinessLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.8,
   },
   pitchChip: {
     marginTop: 8,

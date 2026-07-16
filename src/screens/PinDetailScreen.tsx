@@ -16,8 +16,14 @@ import {
 } from 'react-native';
 import type { Pin } from '../store/pins';
 import { shareToCalTopo, copyCoordinates, calTopoViewUrl } from '../lib/caltopo';
+import { buildPinReport, writeDiagnostic } from '../lib/diagnostics';
+import { destinationPoint } from '../lib/geo';
 
 const PIN_COLORS = ['#E8C266', '#7FB3D5', '#8FBF6F', '#D97D6C', '#B98FD1', '#5FBFB3'];
+
+const MIN_MANUAL_DISTANCE_M = 50;
+const MAX_MANUAL_DISTANCE_M = 30000;
+const DISTANCE_STEPS_M = [-1000, -100, -10, 10, 100, 1000];
 
 interface PinDetailScreenProps {
   pin: Pin | null;
@@ -29,7 +35,30 @@ interface PinDetailScreenProps {
   onDelete: () => void;
   onStartAdjust: () => void;
   onStopAdjust: () => void;
+  /**
+   * Recompute the pin's position along its original bearing at a manually
+   * chosen distance. Optional with a no-op default so this screen keeps
+   * working for any parent that hasn't wired it yet.
+   *
+   * INTEGRATOR NOTE (MapScreen.tsx is not owned by this change): wire this
+   * identically to WaypointsScreen's handleMovePin below — i.e.
+   *   onMovePin={(lat, lon, distanceM) => {
+   *     if (selectedPinId) updatePin(selectedPinId, { lat, lon, distanceM });
+   *   }}
+   * passed into MapScreen's <PinDetailScreen /> alongside the existing props.
+   */
+  onMovePin?: (lat: number, lon: number, distanceM: number) => void;
 }
+
+// In-progress "report inaccurate pin" wizard state, keyed by pinId, kept at
+// module scope so it survives the sheet collapsing into the adjust-mode
+// banner (adjusting=true unmounts nothing here, but this also protects
+// against the parent remounting PinDetailScreen while the user is mid-flow).
+interface PendingReport {
+  computedLat: number;
+  computedLon: number;
+}
+const pendingReports = new Map<string, PendingReport>();
 
 function formatCoord(value: number): string {
   return value.toFixed(6);
@@ -54,10 +83,25 @@ export default function PinDetailScreen({
   onDelete,
   onStartAdjust,
   onStopAdjust,
+  onMovePin = () => {},
 }: PinDetailScreenProps) {
   const [editingLabel, setEditingLabel] = useState(false);
   const [draftLabel, setDraftLabel] = useState('');
   const [copied, setCopied] = useState(false);
+
+  // "Report inaccurate pin" wizard: step 1 (no report in progress) shows the
+  // explainer + a button that snapshots the pin's CURRENT lat/lon as
+  // `computed` and hands off to Adjust mode. Step 2 (report in progress)
+  // shows a note field + "Finish report", which uses the pin's (now-dragged)
+  // lat/lon as `corrected`.
+  const [reportNote, setReportNote] = useState('');
+  const [reportSubmitting, setReportSubmitting] = useState(false);
+  const pendingReport = pin ? pendingReports.get(pin.id) ?? null : null;
+
+  // Manual range stepper: distance is derived from the pin whenever it's not
+  // actively being edited, so it stays correct if the pin changes underneath
+  // (e.g. a report-wizard adjust just landed).
+  const [manualDistanceM, setManualDistanceM] = useState<number | null>(null);
 
   const translateY = useRef(new Animated.Value(0)).current;
 
@@ -114,6 +158,16 @@ export default function PinDetailScreen({
     }
   }, [visible, adjusting]);
 
+  // Transient per-pin UI (manual-range stepper, in-flight report note) isn't
+  // persisted — reset it whenever a different pin is shown. WaypointsScreen/
+  // MapScreen keep this component mounted and just swap the `pin` prop, so
+  // without this these would leak the previous pin's in-progress state.
+  // (pendingReports itself is keyed by pinId, so it doesn't need resetting.)
+  useEffect(() => {
+    setManualDistanceM(null);
+    setReportNote('');
+  }, [pin?.id]);
+
   if (!pin) return null;
 
   const beginEditLabel = () => {
@@ -160,14 +214,75 @@ export default function PinDetailScreen({
     });
   };
 
+  // --- Report inaccurate pin (two-step in-sheet wizard) ---------------------
+
+  const beginReport = () => {
+    // Step 1: snapshot the CURRENT position as `computed` (the position at
+    // mark time / before this report's adjustment), then send the user to
+    // Adjust mode to drag the pin to where the target really is.
+    pendingReports.set(pin.id, { computedLat: pin.lat, computedLon: pin.lon });
+    setReportNote('');
+    onStartAdjust();
+  };
+
+  const cancelReport = () => {
+    pendingReports.delete(pin.id);
+    setReportNote('');
+  };
+
+  const finishReport = async () => {
+    if (!pendingReport) return;
+    setReportSubmitting(true);
+    try {
+      const report = buildPinReport(
+        pin,
+        pendingReport.computedLat,
+        pendingReport.computedLon,
+        pin.lat,
+        pin.lon,
+        reportNote.trim()
+      );
+      await writeDiagnostic(report);
+      pendingReports.delete(pin.id);
+      setReportNote('');
+      Alert.alert('Report saved', 'Thanks — the diagnostic was saved on-device. Share it from Diagnostics on the Waypoints tab.');
+    } catch (err) {
+      Alert.alert('Could not save report', 'Something went wrong writing the diagnostic file. Please try again.');
+    } finally {
+      setReportSubmitting(false);
+    }
+  };
+
+  // --- Manual range mode ------------------------------------------------
+
+  const hasOrigin = pin.originLat != null && pin.originLon != null && pin.headingUsed != null;
+  const currentDistanceM = manualDistanceM ?? pin.distanceM ?? MIN_MANUAL_DISTANCE_M;
+
+  const applyManualDistance = (nextDistanceM: number) => {
+    if (!hasOrigin) return;
+    const clamped = Math.min(MAX_MANUAL_DISTANCE_M, Math.max(MIN_MANUAL_DISTANCE_M, nextDistanceM));
+    setManualDistanceM(clamped);
+    const dest = destinationPoint(pin.originLat as number, pin.originLon as number, pin.headingUsed as number, clamped);
+    onMovePin(dest.lat, dest.lon, clamped);
+  };
+
+  const stepManualDistance = (deltaM: number) => {
+    applyManualDistance(currentDistanceM + deltaM);
+  };
+
   // Adjust-position mode: modal collapses to a slim banner so the map + draggable
   // marker are visible and usable underneath.
   if (adjusting) {
+    const reportInProgress = pendingReport !== null;
     return (
       <Modal visible={visible} transparent animationType="fade">
         <View style={styles.adjustBannerWrap} pointerEvents="box-none">
           <View style={styles.adjustBanner}>
-            <Text style={styles.adjustBannerText}>Drag the pin to adjust its position</Text>
+            <Text style={styles.adjustBannerText}>
+              {reportInProgress
+                ? 'Drag the pin to where the target REALLY is'
+                : 'Drag the pin to adjust its position'}
+            </Text>
             <Pressable style={styles.adjustDoneButton} onPress={onStopAdjust}>
               <Text style={styles.adjustDoneButtonText}>Done</Text>
             </Pressable>
@@ -230,6 +345,9 @@ export default function PinDetailScreen({
                 value={pin.pitchUsed != null ? `${pin.pitchUsed.toFixed(1)}°` : '—'}
               />
               <InfoRow label="Created" value={formatDate(pin.createdAt)} />
+              {pin.confidence != null ? (
+                <InfoRow label="Confidence" value={capitalize(pin.confidence)} />
+              ) : null}
             </View>
 
             <Text style={styles.sectionTitle}>Color</Text>
@@ -246,6 +364,40 @@ export default function PinDetailScreen({
                 />
               ))}
             </View>
+
+            {hasOrigin ? (
+              <>
+                <Text style={styles.sectionTitle}>Manual range</Text>
+                <Pressable
+                  style={styles.exportButton}
+                  onPress={() => setManualDistanceM(currentDistanceM)}
+                >
+                  <Text style={styles.exportButtonText}>Set distance manually</Text>
+                </Pressable>
+                {manualDistanceM != null ? (
+                  <View style={styles.stepperWrap}>
+                    <Text style={styles.stepperDistance}>{formatDistance(currentDistanceM)}</Text>
+                    <View style={styles.stepperRow}>
+                      {DISTANCE_STEPS_M.map((delta) => (
+                        <Pressable
+                          key={delta}
+                          style={styles.stepperButton}
+                          onPress={() => stepManualDistance(delta)}
+                        >
+                          <Text style={styles.stepperButtonText}>
+                            {delta > 0 ? `+${formatDistance(delta)}` : `−${formatDistance(-delta)}`}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                    <Text style={styles.exportCaption}>
+                      Recomputes the pin along its original bearing at the chosen distance
+                      (clamped {formatDistance(MIN_MANUAL_DISTANCE_M)}–{formatDistance(MAX_MANUAL_DISTANCE_M)}).
+                    </Text>
+                  </View>
+                ) : null}
+              </>
+            ) : null}
 
             <Text style={styles.sectionTitle}>Export</Text>
 
@@ -266,6 +418,48 @@ export default function PinDetailScreen({
             <Text style={styles.exportCaption}>
               Opens the location in CalTopo but doesn't add the pin (CalTopo limitation).
             </Text>
+
+            <Text style={styles.sectionTitle}>Feedback</Text>
+
+            {pendingReport ? (
+              <>
+                <Text style={styles.exportCaption}>
+                  Step 2 of 2 — the pin is now at the corrected position. Add an optional note, then
+                  finish the report.
+                </Text>
+                <TextInput
+                  value={reportNote}
+                  onChangeText={setReportNote}
+                  placeholder="What was wrong? (optional)"
+                  placeholderTextColor="#777"
+                  style={styles.reportInput}
+                  multiline
+                />
+                <Pressable
+                  style={styles.exportButton}
+                  onPress={finishReport}
+                  disabled={reportSubmitting}
+                >
+                  <Text style={styles.exportButtonText}>
+                    {reportSubmitting ? 'Saving…' : 'Finish report'}
+                  </Text>
+                </Pressable>
+                <Pressable style={styles.closeButton} onPress={cancelReport}>
+                  <Text style={styles.closeButtonText}>Cancel report</Text>
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Text style={styles.exportCaption}>
+                  First drag the pin to where the target REALLY is (Adjust position), then report.
+                  This saves a local diagnostic file comparing the computed vs. corrected position —
+                  it never leaves the device except by explicit share.
+                </Text>
+                <Pressable style={styles.exportButton} onPress={beginReport}>
+                  <Text style={styles.exportButtonText}>Report inaccurate pin</Text>
+                </Pressable>
+              </>
+            )}
 
             <Pressable style={styles.adjustButton} onPress={onStartAdjust}>
               <Text style={styles.adjustButtonText}>Adjust position</Text>
@@ -288,6 +482,18 @@ export default function PinDetailScreen({
 const CARDINALS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 function cardinalFor(deg: number): string {
   return CARDINALS[Math.round(((deg % 360) + 360) % 360 / 22.5) % 16];
+}
+
+function capitalize(s: string): string {
+  return s.length > 0 ? s[0].toUpperCase() + s.slice(1) : s;
+}
+
+/** Formats a meter distance as "1.2 km" above 1000m, otherwise "###m". */
+function formatDistance(distanceM: number): string {
+  if (distanceM >= 1000) {
+    return `${(distanceM / 1000).toFixed(distanceM % 1000 === 0 ? 0 : 1)} km`;
+  }
+  return `${distanceM.toFixed(0)} m`;
 }
 
 function InfoRow({ label, value }: { label: string; value: string }) {
@@ -483,5 +689,49 @@ const styles = StyleSheet.create({
     color: '#1a1a1a',
     fontWeight: '700',
     fontSize: 13,
+  },
+  stepperWrap: {
+    marginTop: 10,
+    marginBottom: 4,
+  },
+  stepperDistance: {
+    color: '#E8C266',
+    fontSize: 20,
+    fontWeight: '700',
+    textAlign: 'center',
+    marginBottom: 10,
+  },
+  stepperRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    justifyContent: 'center',
+  },
+  stepperButton: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#3a3226',
+    backgroundColor: '#232323',
+    minWidth: 56,
+    alignItems: 'center',
+  },
+  stepperButtonText: {
+    color: '#eee',
+    fontWeight: '600',
+    fontSize: 13,
+  },
+  reportInput: {
+    marginTop: 8,
+    marginBottom: 4,
+    borderWidth: 1,
+    borderColor: '#3a3226',
+    borderRadius: 10,
+    padding: 10,
+    color: '#eee',
+    fontSize: 14,
+    minHeight: 60,
+    textAlignVertical: 'top',
   },
 });

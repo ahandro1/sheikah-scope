@@ -14,6 +14,14 @@ export interface Pin {
   createdAt: number;
   label: string;
   color: string; // hex; default a BotW-ish gold '#E8C266'
+
+  // Additive field-diagnostics fields — optional so old stored pins (missing
+  // these keys entirely) continue to load unchanged.
+  originLat?: number | null; // shot origin (observer position) latitude
+  originLon?: number | null; // shot origin (observer position) longitude
+  confidence?: 'high' | 'medium' | 'low' | null;
+  distanceLowM?: number | null;
+  distanceHighM?: number | null;
 }
 
 export const DEFAULT_PIN_COLOR = '#E8C266';

@@ -259,6 +259,9 @@ export default function MapScreen() {
         onDelete={handleDelete}
         onStartAdjust={handleStartAdjust}
         onStopAdjust={handleStopAdjust}
+        onMovePin={(lat, lon, distanceM) => {
+          if (selectedPinId) updatePin(selectedPinId, { lat, lon, distanceM });
+        }}
       />
     </View>
   );

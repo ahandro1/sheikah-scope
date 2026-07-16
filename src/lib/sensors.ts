@@ -57,6 +57,242 @@ export interface RawSensorDebug {
 }
 
 // -----------------------------------------------------------------------------
+// Shot-solution ring buffer
+// -----------------------------------------------------------------------------
+// The shutter used to snapshot ONE instantaneous reading. Hand wobble plus the
+// gravity EMA's lag (see GRAVITY_SMOOTHING_ALPHA) made that reading
+// unrepresentative of where the phone was actually pointed. Instead, every
+// heading/pitch sample observed while useScopeSensors is active is appended to
+// a short rolling buffer here; at shot time computeShotSolution() derives a
+// robust (median-based, wrap-safe) estimate from the last ~700ms.
+
+export interface SensorSample {
+  t: number;
+  headingRawDeg: number | null;
+  headingSource: 'true' | 'magnetic' | null;
+  headingAccuracy: number | null;
+  gravity: { x: number; y: number; z: number } | null;
+  pitchRawDeg: number | null;
+}
+
+/** How long samples are retained in the ring buffer. */
+const SENSOR_WINDOW_MS = 1500;
+
+let sensorRingBuffer: SensorSample[] = [];
+
+/** Drop samples older than SENSOR_WINDOW_MS relative to now. */
+function pruneRingBuffer(now: number): void {
+  const cutoff = now - SENSOR_WINDOW_MS;
+  let start = 0;
+  while (start < sensorRingBuffer.length && sensorRingBuffer[start].t < cutoff) {
+    start++;
+  }
+  if (start > 0) {
+    sensorRingBuffer = sensorRingBuffer.slice(start);
+  }
+}
+
+/**
+ * Push a sample into the shared ring buffer. Heading and pitch streams are
+ * merged into one timeline with per-field nulls (heading events are sparse;
+ * DeviceMotion/pitch samples arrive at ~30Hz) rather than kept separate, so
+ * computeShotSolution can do a single time-windowed scan.
+ */
+function pushSensorSample(sample: Omit<SensorSample, 't'> & { t?: number }): void {
+  const t = sample.t ?? Date.now();
+  sensorRingBuffer.push({
+    t,
+    headingRawDeg: sample.headingRawDeg,
+    headingSource: sample.headingSource,
+    headingAccuracy: sample.headingAccuracy,
+    gravity: sample.gravity,
+    pitchRawDeg: sample.pitchRawDeg,
+  });
+  pruneRingBuffer(t);
+}
+
+/** Clear the ring buffer, e.g. when the scope screen deactivates. */
+function clearSensorRingBuffer(): void {
+  sensorRingBuffer = [];
+}
+
+/**
+ * Return buffered samples, optionally only those at/after `sinceMs` (epoch
+ * ms). Samples older than the ~1.5s retention window are never returned.
+ */
+export function getSensorWindow(sinceMs?: number): SensorSample[] {
+  pruneRingBuffer(Date.now());
+  if (sinceMs === undefined) return sensorRingBuffer.slice();
+  return sensorRingBuffer.filter((s) => s.t >= sinceMs);
+}
+
+// -----------------------------------------------------------------------------
+// Circular statistics helpers (wrap-safe across 0/360)
+// -----------------------------------------------------------------------------
+
+function degToRad(deg: number): number {
+  return (deg * Math.PI) / 180;
+}
+
+function radToDeg(rad: number): number {
+  return (rad * 180) / Math.PI;
+}
+
+/** Normalize a degree delta into (-180, 180]. Local copy — sensors.ts stays
+ * independent of lib/calibration.ts (same math as calibration's signedDeltaDeg). */
+function signedDeltaDeg(deg: number): number {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  return d;
+}
+
+/**
+ * Circular median of a set of headings (degrees). Rotates every sample into
+ * the [-180, 180) frame relative to the circular mean (a stable reference
+ * point near the cluster), takes the ordinary median of the rotated values,
+ * then rotates back — this sidesteps the 0/360 wrap without needing a
+ * "correct" branch cut chosen in advance.
+ */
+function circularMedianDeg(headings: number[]): number | null {
+  if (headings.length === 0) return null;
+  if (headings.length === 1) return normalizeDeg(headings[0]);
+
+  // Reference point: circular mean via unit-vector averaging.
+  let sumX = 0;
+  let sumY = 0;
+  for (const h of headings) {
+    const r = degToRad(h);
+    sumX += Math.cos(r);
+    sumY += Math.sin(r);
+  }
+  // Degenerate case (samples symmetrically opposed, mean vector ~0): fall
+  // back to the first sample as the reference — any reference still gives a
+  // well-defined rotate/median/rotate-back result.
+  const refRad = sumX === 0 && sumY === 0 ? degToRad(headings[0]) : Math.atan2(sumY, sumX);
+  const refDeg = radToDeg(refRad);
+
+  const rotated = headings
+    .map((h) => signedDeltaDeg(h - refDeg))
+    .sort((a, b) => a - b);
+
+  const mid = Math.floor(rotated.length / 2);
+  const medianRotated =
+    rotated.length % 2 === 1 ? rotated[mid] : (rotated[mid - 1] + rotated[mid]) / 2;
+
+  return normalizeDeg(refDeg + medianRotated);
+}
+
+/**
+ * Circular spread of a set of headings (degrees), expressed as an angular
+ * deviation in degrees: sqrt(2 * (1 - R)) in radians (Mardia's circular
+ * standard deviation), where R is the mean resultant length (1 = perfectly
+ * concentrated, 0 = uniformly spread). Behaves like an ordinary standard
+ * deviation for small spreads and stays well-defined for large ones.
+ */
+function circularSpreadDeg(headings: number[]): number {
+  if (headings.length <= 1) return 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (const h of headings) {
+    const r = degToRad(h);
+    sumX += Math.cos(r);
+    sumY += Math.sin(r);
+  }
+  const n = headings.length;
+  const R = Math.hypot(sumX, sumY) / n;
+  const clampedR = Math.min(1, Math.max(0, R));
+  return radToDeg(Math.sqrt(2 * (1 - clampedR)));
+}
+
+/** Ordinary (linear) median for pitch — no wraparound needed (±90°). */
+function linearMedian(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Median absolute deviation (scaled ~like a std-dev) for pitch spread. */
+function linearSpread(values: number[], median: number): number {
+  if (values.length <= 1) return 0;
+  const deviations = values.map((v) => Math.abs(v - median)).sort((a, b) => a - b);
+  const mid = Math.floor(deviations.length / 2);
+  const mad =
+    deviations.length % 2 === 1 ? deviations[mid] : (deviations[mid - 1] + deviations[mid]) / 2;
+  // 1.4826 scales MAD to be comparable to a standard deviation under
+  // normality — keeps the spread thresholds in computeShotSolution intuitive.
+  return mad * 1.4826;
+}
+
+/** Recompute a sample's raw pitch from its raw (unsmoothed) gravity vector. */
+function pitchFromGravity(gravity: { x: number; y: number; z: number }): number {
+  const pitchRad = Math.atan2(gravity.z, Math.hypot(gravity.x, gravity.y));
+  return PITCH_SIGN * radToDeg(pitchRad);
+}
+
+// -----------------------------------------------------------------------------
+// computeShotSolution
+// -----------------------------------------------------------------------------
+
+export interface ShotSolution {
+  /** Circular median of RAW (uncalibrated) headings in the window, degrees. */
+  headingDeg: number | null;
+  /** Median of RAW per-sample pitch (unsmoothed gravity, PITCH_SIGN applied). */
+  pitchDeg: number | null;
+  /** Circular spread (angular deviation, degrees) of the heading samples. */
+  headingSpreadDeg: number;
+  /** Spread (scaled MAD, degrees) of the pitch samples. */
+  pitchSpreadDeg: number;
+  /** Total number of samples (heading + pitch) contributing to this solution. */
+  sampleCount: number;
+  steadiness: 'steady' | 'ok' | 'unstable';
+}
+
+const DEFAULT_SOLUTION_WINDOW_MS = 700;
+
+/** steady: <1.5° heading & <0.5° pitch spread. unstable: >5° or >2°. else ok. */
+function classifySteadiness(headingSpreadDeg: number, pitchSpreadDeg: number): ShotSolution['steadiness'] {
+  if (headingSpreadDeg > 5 || pitchSpreadDeg > 2) return 'unstable';
+  if (headingSpreadDeg < 1.5 && pitchSpreadDeg < 0.5) return 'steady';
+  return 'ok';
+}
+
+/**
+ * Derive a robust heading/pitch estimate from the last `windowMs` of buffered
+ * sensor samples (default 700ms). Uses circular median for heading (wrap-safe)
+ * and linear median for pitch, both computed from RAW per-sample data — NOT
+ * the display-smoothed pitch EMA — so a shot taken mid-tilt isn't biased by
+ * the smoother's ~0.6s lag. Callers apply the calibration offset themselves.
+ */
+export function computeShotSolution(windowMs: number = DEFAULT_SOLUTION_WINDOW_MS): ShotSolution {
+  const now = Date.now();
+  const since = now - windowMs;
+  const samples = getSensorWindow(since);
+
+  const headings = samples
+    .map((s) => s.headingRawDeg)
+    .filter((h): h is number => h !== null);
+  const pitches = samples
+    .map((s) => (s.gravity !== null ? pitchFromGravity(s.gravity) : s.pitchRawDeg))
+    .filter((p): p is number => p !== null);
+
+  const headingDeg = circularMedianDeg(headings);
+  const pitchMedian = linearMedian(pitches);
+  const headingSpreadDeg = circularSpreadDeg(headings);
+  const pitchSpreadDeg = pitchMedian === null ? 0 : linearSpread(pitches, pitchMedian);
+
+  return {
+    headingDeg,
+    pitchDeg: pitchMedian,
+    headingSpreadDeg,
+    pitchSpreadDeg,
+    sampleCount: samples.length,
+    steadiness: classifySteadiness(headingSpreadDeg, pitchSpreadDeg),
+  };
+}
+
+// -----------------------------------------------------------------------------
 // Internal shared smoothing helpers
 // -----------------------------------------------------------------------------
 
@@ -103,6 +339,7 @@ export function useScopeSensors(active: boolean): ScopeSensorState {
         location: null,
       }));
       smoothedGravityRef.current = null;
+      clearSensorRingBuffer();
       return;
     }
 
@@ -159,16 +396,24 @@ export function useScopeSensors(active: boolean): ScopeSensorState {
           headingSource = 'magnetic';
           rawHeadingValue = h.magHeading;
         }
+        const normalizedHeading = normalizeDeg(rawHeadingValue);
         setState((s) => ({
           ...s,
           // Raw, unsmoothed — see header comment. iOS has already fused/filtered it.
-          headingDeg: normalizeDeg(rawHeadingValue),
+          headingDeg: normalizedHeading,
           magHeadingDeg: normalizeDeg(h.magHeading),
           headingSource,
           // RAW value passed through unmodified — do not interpret (0-3 quantization
           // semantics on Expo are unverified; -1 = invalid per Apple docs).
           headingAccuracy: h.accuracy,
         }));
+        pushSensorSample({
+          headingRawDeg: normalizedHeading,
+          headingSource,
+          headingAccuracy: h.accuracy,
+          gravity: null,
+          pitchRawDeg: null,
+        });
       });
       if (cancelled) {
         headingSub?.remove();
@@ -202,6 +447,16 @@ export function useScopeSensors(active: boolean): ScopeSensorState {
         const pitchDeg = PITCH_SIGN * ((pitchRad * 180) / Math.PI);
 
         setState((s) => ({ ...s, pitchDeg }));
+        // Ring buffer gets the RAW (unsmoothed) per-sample gravity vector, not
+        // the display EMA — computeShotSolution derives its own raw pitch from
+        // this so a shot isn't biased by the smoother's ~0.6s lag.
+        pushSensorSample({
+          headingRawDeg: null,
+          headingSource: null,
+          headingAccuracy: null,
+          gravity: unit,
+          pitchRawDeg: null,
+        });
       });
     }
 
