@@ -18,9 +18,17 @@ const STORAGE_KEY = 'sheikah-scope:settings';
 
 interface Settings {
   headingDisplayMode: HeadingDisplayMode;
+  /**
+   * Constant correction (degrees) ADDED to the raw sensor pitch before it is
+   * used for ray-casting and shown on the HUD. Set by "level to horizon"
+   * calibration: aim at the true horizon, and the trim is chosen so the
+   * corrected pitch reads 0 there. Cancels a systematic accelerometer/hold
+   * bias that otherwise makes level aims land the pin far too close.
+   */
+  pitchTrimDeg: number;
 }
 
-let settings: Settings = { headingDisplayMode: 'true' };
+let settings: Settings = { headingDisplayMode: 'true', pitchTrimDeg: 0 };
 let loadStarted = false;
 const subscribers = new Set<() => void>();
 
@@ -37,10 +45,15 @@ function startLoad(): void {
     .then((raw) => {
       if (!raw) return;
       const parsed = JSON.parse(raw);
+      const next = { ...settings };
       if (parsed && (parsed.headingDisplayMode === 'true' || parsed.headingDisplayMode === 'magnetic')) {
-        settings = { ...settings, headingDisplayMode: parsed.headingDisplayMode };
-        subscribers.forEach((notify) => notify());
+        next.headingDisplayMode = parsed.headingDisplayMode;
       }
+      if (parsed && typeof parsed.pitchTrimDeg === 'number' && Number.isFinite(parsed.pitchTrimDeg)) {
+        next.pitchTrimDeg = parsed.pitchTrimDeg;
+      }
+      settings = next;
+      subscribers.forEach((notify) => notify());
     })
     .catch(() => {});
 }
@@ -70,4 +83,26 @@ export function useHeadingDisplayMode(): {
   }, []);
 
   return { mode, toggleMode };
+}
+
+export function usePitchTrim(): {
+  pitchTrimDeg: number;
+  setPitchTrim: (deg: number) => void;
+  clearPitchTrim: () => void;
+} {
+  const pitchTrimDeg = useSyncExternalStore(subscribe, () => settings.pitchTrimDeg);
+
+  useEffect(() => {
+    startLoad();
+  }, []);
+
+  const setPitchTrim = useCallback((deg: number) => {
+    setSettings({ ...settings, pitchTrimDeg: deg });
+  }, []);
+
+  const clearPitchTrim = useCallback(() => {
+    setSettings({ ...settings, pitchTrimDeg: 0 });
+  }, []);
+
+  return { pitchTrimDeg, setPitchTrim, clearPitchTrim };
 }

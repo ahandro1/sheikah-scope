@@ -18,6 +18,9 @@ interface TopHudProps {
   onHeadingLongPress: () => void;
   /** Rolling-window steadiness (see lib/sensors computeShotSolution). Omit to hide the dot. */
   steadiness?: Steadiness | null;
+  /** Active horizon pitch-trim (degrees), 0/null when uncalibrated. */
+  pitchTrimDeg?: number | null;
+  onClearPitchTrim?: () => void;
 }
 
 const STEADINESS_COLORS: Record<Steadiness, string> = {
@@ -49,6 +52,8 @@ export default function TopHud({
   onClearCalibration,
   onHeadingLongPress,
   steadiness = null,
+  pitchTrimDeg = null,
+  onClearPitchTrim,
 }: TopHudProps) {
   return (
     <View style={styles.container} pointerEvents="box-none">
@@ -84,6 +89,14 @@ export default function TopHud({
             <Text style={styles.calChipText}>
               CAL {calOffsetDeg >= 0 ? '+' : ''}
               {calOffsetDeg.toFixed(1)}°
+            </Text>
+          </Pressable>
+        )}
+        {pitchTrimDeg !== null && pitchTrimDeg !== 0 && (
+          <Pressable onPress={onClearPitchTrim} hitSlop={8} style={styles.calChip}>
+            <Text style={styles.calChipText}>
+              TRIM {pitchTrimDeg >= 0 ? '+' : ''}
+              {pitchTrimDeg.toFixed(1)}°
             </Text>
           </Pressable>
         )}

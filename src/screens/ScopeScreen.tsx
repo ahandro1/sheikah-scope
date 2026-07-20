@@ -16,7 +16,7 @@ import ShutterButton from '../components/ShutterButton';
 import TargetReadout from '../components/TargetReadout';
 import SensorDebugPanel from '../components/SensorDebugPanel';
 import { COLORS } from '../components/theme';
-import { useHeadingDisplayMode } from '../lib/settings';
+import { useHeadingDisplayMode, usePitchTrim } from '../lib/settings';
 import {
   useCalibration,
   applyOffset,
@@ -81,6 +81,11 @@ export interface ScopeMark {
     pitchSpreadDeg: number;
     steadiness: 'steady' | 'ok' | 'unstable';
     sampleCount: number;
+    // pitchDeg above is the value USED (raw + trim). These record the split for
+    // diagnostics: pitchRawDeg is the uncorrected sensor pitch, pitchTrimDeg the
+    // horizon-calibration correction that was applied.
+    pitchRawDeg?: number;
+    pitchTrimDeg?: number;
     /** GPS horizontal accuracy at mark time, meters (for field diagnostics). */
     locationAccuracyM: number | null;
   };
@@ -143,10 +148,23 @@ export default function ScopeScreen({
   useEffect(() => {
     calOffsetRef.current = calibration.offsetDeg;
   }, [calibration.offsetDeg]);
+
+  // Pitch trim ("level to horizon" calibration): a constant correction ADDED to
+  // the raw sensor pitch before ray-casting/display, cancelling a systematic
+  // downward bias that otherwise lands level aims far too close. Kept in a ref
+  // so the poll/shutter read the current value without re-subscribing.
+  const { pitchTrimDeg, setPitchTrim, clearPitchTrim } = usePitchTrim();
+  const pitchTrimRef = useRef(0);
+  useEffect(() => {
+    pitchTrimRef.current = pitchTrimDeg;
+  }, [pitchTrimDeg]);
+
+  const correctedPitchDeg =
+    sensors.pitchDeg !== null ? sensors.pitchDeg + pitchTrimDeg : null;
   // Within ~1.5° of the horizon a terrain ray grazes flat ground for kilometers
   // before touching down — tiny pitch wobble swings the hit distance wildly.
   const isGrazing =
-    sensors.pitchDeg !== null && Math.abs(sensors.pitchDeg) < 1.5 && target !== null;
+    correctedPitchDeg !== null && Math.abs(correctedPitchDeg) < 1.5 && target !== null;
 
   // Keep latest sensor snapshot in a ref so the shutter handler and poll loop
   // can read current values without re-subscribing.
@@ -177,7 +195,7 @@ export default function ScopeScreen({
             lat: s.location.lat,
             lon: s.location.lon,
             headingDeg: applyOffset(s.headingDeg, calOffsetRef.current),
-            pitchDeg: s.pitchDeg,
+            pitchDeg: s.pitchDeg + pitchTrimRef.current,
           },
           { headingSpreadDeg: liveSolution.headingSpreadDeg, pitchSpreadDeg: liveSolution.pitchSpreadDeg }
         );
@@ -250,6 +268,45 @@ export default function ScopeScreen({
     commit();
   }, [calibration]);
 
+  const handleLevelHorizon = useCallback(() => {
+    // Aim at the true horizon, tap: choose the trim so the corrected pitch reads
+    // 0 there. computeShotSolution().pitchDeg is the RAW (untrimmed) median.
+    const solution = computeShotSolution();
+    if (solution.pitchDeg === null) {
+      Alert.alert('No pitch yet', 'Waiting for motion sensor — try again in a moment.');
+      return;
+    }
+    const rawPitch = solution.pitchDeg;
+    const newTrim = -rawPitch;
+    const apply = () => {
+      setPitchTrim(newTrim);
+      Alert.alert(
+        'Horizon set',
+        `Pitch corrected by ${newTrim >= 0 ? '+' : ''}${newTrim.toFixed(1)}°. Aiming level now reads 0°. Tap the TRIM chip to clear it.`
+      );
+    };
+    if (solution.steadiness === 'unstable') {
+      Alert.alert(
+        'Hold steadier',
+        'The phone was moving while leveling. Hold it steady on the horizon and tap again.',
+        [{ text: 'OK' }]
+      );
+      return;
+    }
+    if (Math.abs(rawPitch) > 30) {
+      Alert.alert(
+        'Large correction',
+        `That would trim pitch by ${newTrim.toFixed(0)}° — make sure the reticle is on the true horizon (not the ground or sky). Apply anyway?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Apply', onPress: apply },
+        ]
+      );
+      return;
+    }
+    apply();
+  }, [setPitchTrim]);
+
   const showMarkedConfirmation = useCallback(() => {
     setMarkedVisible(true);
     markedAnim.setValue(0);
@@ -281,14 +338,19 @@ export default function ScopeScreen({
       const solution = computeShotSolution();
       const s = sensorsRef.current;
       const resolvedHeadingDeg = solution.headingDeg ?? s.headingDeg;
-      const resolvedPitchDeg = solution.pitchDeg ?? s.pitchDeg;
+      const rawPitchDeg = solution.pitchDeg ?? s.pitchDeg;
+      // Pitch actually used = raw sensor pitch + horizon-calibration trim.
+      const resolvedPitchDeg = rawPitchDeg !== null ? rawPitchDeg + pitchTrimRef.current : null;
 
-      // Snapshot sensor values from the settled solution (calibration-corrected heading).
+      // Snapshot sensor values from the settled solution (calibration-corrected
+      // heading; horizon-trimmed pitch — pitchDeg is the value actually used).
       const snapshotSensors = {
         lat: s.location?.lat ?? 0,
         lon: s.location?.lon ?? 0,
         headingDeg: applyOffset(resolvedHeadingDeg ?? 0, calOffsetRef.current),
         pitchDeg: resolvedPitchDeg ?? 0,
+        pitchRawDeg: rawPitchDeg ?? 0,
+        pitchTrimDeg: pitchTrimRef.current,
         headingAccuracy: s.headingAccuracy,
         headingSpreadDeg: solution.headingSpreadDeg,
         pitchSpreadDeg: solution.pitchSpreadDeg,
@@ -386,7 +448,7 @@ export default function ScopeScreen({
         headingSource={sensors.headingSource}
         displayMode={headingDisplayMode}
         onToggleDisplayMode={toggleHeadingDisplayMode}
-        pitchDeg={sensors.pitchDeg}
+        pitchDeg={correctedPitchDeg}
         accuracyBad={accuracyBad}
         steadiness={steadiness}
         calOffsetDeg={calibration.calibratedAt !== null ? calibration.offsetDeg : null}
@@ -394,6 +456,13 @@ export default function ScopeScreen({
           Alert.alert('Clear calibration?', 'Headings go back to the uncorrected compass.', [
             { text: 'Cancel', style: 'cancel' },
             { text: 'Clear', style: 'destructive', onPress: calibration.clear },
+          ]);
+        }}
+        pitchTrimDeg={pitchTrimDeg}
+        onClearPitchTrim={() => {
+          Alert.alert('Clear horizon trim?', 'Pitch goes back to the uncorrected sensor value.', [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Clear', style: 'destructive', onPress: clearPitchTrim },
           ]);
         }}
         onHeadingLongPress={handleHeadingLongPress}
@@ -435,6 +504,14 @@ export default function ScopeScreen({
           </Text>
         )}
       </View>
+
+      {/* Level-to-horizon pitch calibration. Hidden while the compass
+          calibration banner is up to avoid a cluttered control area. */}
+      {calibration.target === null && (
+        <Pressable style={styles.levelButton} onPress={handleLevelHorizon}>
+          <Text style={styles.levelButtonText}>⊹ Level to horizon</Text>
+        </Pressable>
+      )}
 
       <View style={styles.bottomArea}>
         <ShutterButton onPress={handleShutterPress} disabled={!cameraReady} />
@@ -507,6 +584,23 @@ const styles = StyleSheet.create({
   bottomArea: {
     paddingBottom: 48,
     alignItems: 'center',
+  },
+  levelButton: {
+    position: 'absolute',
+    bottom: 140,
+    alignSelf: 'center',
+    backgroundColor: 'rgba(10,16,20,0.8)',
+    borderWidth: 1,
+    borderColor: COLORS.cyan,
+    borderRadius: 16,
+    paddingVertical: 7,
+    paddingHorizontal: 16,
+  },
+  levelButtonText: {
+    color: COLORS.cyan,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.5,
   },
   permissionTitle: {
     color: COLORS.textPrimary,
