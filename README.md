@@ -4,6 +4,10 @@ A real-life version of the map-pin scope from *The Legend of Zelda: Breath of th
 
 Aim your phone's camera at a distant mountain, ridge, or landmark and tap — the app figures out **what you're looking at** and drops a GPS pin on it, photo attached. No rangefinder hardware: it ray-casts your position, compass heading, and camera pitch against real terrain elevation data until the sight line meets the ground.
 
+![Side view of the ray-march: a sight line from the observer's eye (position + 1.7 m), aimed along the compass heading and pitch, is sampled at growing steps against the terrain profile; the first point where it dips below the ground is the dropped pin, and the ground distance to that point is the reported distance.](docs/raycast-diagram.png)
+
+*How a pin's location is computed — the sight line marches outward until it meets the terrain.*
+
 ## Features
 
 - **Scope** — live camera viewfinder with a reticle HUD showing heading, pitch, and live distance-to-target; tap to mark a waypoint with the photo.
